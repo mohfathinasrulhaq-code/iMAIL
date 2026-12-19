@@ -1,0 +1,635 @@
+openapi: 3.1.0
+info:
+  title: iMAI Private Enterprise Communication Platform API
+  version: 1.0.0-phase1
+  description: |
+    Phase 1 Server Foundation OpenAPI contract (GNU AGPL-3.0).
+    Aligned with ADR-015: canonical Phase 1 routes + preserved Phase 0 discovery
+    (`/.well-known/imai-server`), enrollment (`POST /enrollments/accept`), and
+    documented backwards-compatible admin aliases.
+    Group/forum communication only — NO direct messages or 1:1 calls.
+  license:
+    name: GNU AGPL-3.0
+    identifier: AGPL-3.0-only
+servers:
+  - url: https://{host}/api/v1
+    variables:
+      host:
+        default: imai.corp.local
+security:
+  - bearerAuth: []
+
+paths:
+  # --- Server Discovery, Info, Health & Pairing ---
+  /server/info:
+    get:
+      summary: Public server identity descriptor, version, and capabilities
+      security: []
+      responses:
+        '200':
+          description: Signed server descriptor & version info
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServerInfoResponse'
+
+  /server/descriptor:
+    get:
+      deprecated: true
+      summary: Alias of /server/info (Phase 0 compatibility)
+      security: []
+      responses:
+        '200':
+          description: Signed server descriptor
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServerInfoResponse'
+
+  /server/health:
+    get:
+      summary: Liveness check (lightweight, zero sensitive details)
+      security: []
+      responses:
+        '200':
+          description: Process alive
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LivenessResponse'
+
+  /server/readiness:
+    get:
+      summary: Public readiness check (minimal status only; zero internal latency or disk topology)
+      security: []
+      responses:
+        '200':
+          description: Ready to serve traffic
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadinessSummaryResponse'
+        '503':
+          description: Service degraded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadinessSummaryResponse'
+
+  /server/pairing:
+    post:
+      summary: Generate signed QR pairing bundle with short-lived single-use enrollment token (users.manage + MFA)
+      description: |
+        Complementary to Phase 0 `POST /enrollments/accept`. Does NOT enroll a device itself;
+        it authorizes an employee onboarding/add-device QR bundle containing `server_id`, `org_id`,
+        `lan_url`, `remote_url`, `fingerprint_sha256`, and a one-time enrollment token.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [intended_employee_id]
+              properties:
+                intended_employee_id: { type: string, format: uuid }
+                token_purpose: { type: string, enum: [initial_enroll, add_device], default: initial_enroll }
+                ttl_seconds: { type: integer, minimum: 60, maximum: 900, default: 600 }
+      responses:
+        '201':
+          description: Pairing bundle issued (plaintext token returned ONCE)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PairingBundleResponse'
+        '403': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+
+  /admin/enrollment-tokens:
+    post:
+      deprecated: true
+      summary: Alias of /server/pairing (Phase 0 compatibility)
+      responses:
+        '201': { description: Pairing bundle issued }
+
+  /enrollments/accept:
+    post:
+      summary: Consume single-use enrollment token and register mobile device keys (Phase 0 contract preserved)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, platform, device_public_key_b64, mls_signature_key_b64]
+              properties:
+                token: { type: string }
+                device_label: { type: string, maxLength: 120 }
+                platform: { type: string, enum: [android, ios] }
+                device_public_key_b64: { type: string }
+                mls_signature_key_b64: { type: string }
+                initial_key_packages_b64:
+                  type: array
+                  maxItems: 50
+                  items: { type: string }
+      responses:
+        '201': { description: Device enrolled }
+        '401': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+
+  # --- Authentication, MFA & Sessions ---
+  /auth/login:
+    post:
+      summary: Authenticate with username, password (Argon2id), and optional enrolled device_id
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                org_slug: { type: string }
+                username: { type: string }
+                password: { type: string, format: password }
+                device_id: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Tokens issued or MFA challenge returned
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '401': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+
+  /auth/password/change:
+    post:
+      summary: Change authenticated user password, clear must_change_password, and revoke all other sessions (ADR-016)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [current_password, new_password]
+              properties:
+                current_password: { type: string, format: password }
+                new_password: { type: string, format: password, minLength: 12 }
+      responses:
+        '200': { description: Password updated and other sessions revoked }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+
+  /auth/mfa/enroll:
+    post:
+      summary: Begin pending TOTP MFA enrollment (requires current_password if MFA is already enabled; ADR-016)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                current_password: { type: string, format: password }
+      responses:
+        '200': { description: Pending TOTP enrollment created (otpauth_url + method_id) }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+
+  /auth/mfa/enroll/confirm:
+    post:
+      summary: Confirm pending TOTP enrollment, replace old methods/recovery codes, return fresh MFA-verified tokens (ADR-016)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              properties:
+                code: { type: string, minLength: 6, maxLength: 16 }
+      responses:
+        '200':
+          description: MFA enabled with recovery codes and elevated token pair
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '401': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+
+  /auth/mfa/verify:
+    post:
+      summary: Verify single-use login-time MFA challenge with TOTP or recovery code (rate-limited; ADR-016)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [mfa_challenge_token, code]
+              properties:
+                mfa_challenge_token: { type: string }
+                code: { type: string }
+      responses:
+        '200':
+          description: MFA-verified token pair issued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '401': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+
+  /auth/refresh:
+    post:
+      summary: Rotate refresh token (revokes entire token family on reuse)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refresh_token]
+              properties:
+                refresh_token: { type: string }
+      responses:
+        '200':
+          description: New access + refresh token pair
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '401': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+
+  /auth/logout:
+    post:
+      summary: Revoke current session
+      responses:
+        '204': { description: Logged out }
+
+  /auth/sessions:
+    get:
+      summary: List active sessions for caller (or target user_id if devices.manage + MFA)
+      parameters:
+        - name: user_id
+          in: query
+          schema: { type: string, format: uuid }
+      responses:
+        '200': { description: Session list }
+
+  /auth/sessions/{id}:
+    delete:
+      summary: Revoke a specific session (and optionally bound device)
+      parameters:
+        - $ref: '#/components/parameters/ResourceId'
+      responses:
+        '204': { description: Session revoked }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /me:
+    get:
+      summary: Read-only administrator-managed profile of authenticated user
+      responses:
+        '200': { description: User & employee profile }
+
+  /me/devices:
+    get:
+      summary: List caller's enrolled devices
+      responses:
+        '200': { description: Device list }
+
+  /me/devices/{id}:
+    delete:
+      summary: Revoke device and flag affected groups removal_pending
+      parameters:
+        - $ref: '#/components/parameters/ResourceId'
+      responses:
+        '204': { description: Device revoked }
+
+  /me/sessions:
+    get:
+      deprecated: true
+      summary: Alias of /auth/sessions
+      responses:
+        '200': { description: Session list }
+
+  /me/sessions/{id}:
+    delete:
+      deprecated: true
+      summary: Alias of /auth/sessions/{id}
+      parameters:
+        - $ref: '#/components/parameters/ResourceId'
+      responses:
+        '204': { description: Session revoked }
+
+  # --- Organization, Departments, Positions, Teams ---
+  /organization:
+    get:
+      summary: Read organization metadata & policies
+      responses:
+        '200': { description: Organization settings }
+    patch:
+      summary: Update organization metadata & policy settings (org.manage + MFA)
+      responses:
+        '200': { description: Updated }
+
+  /departments:
+    get:
+      summary: List departments in organization
+      responses: { '200': { description: Departments } }
+    post:
+      summary: Create department (departments.manage)
+      responses: { '201': { description: Created } }
+
+  /positions:
+    get:
+      summary: List positions in organization
+      responses: { '200': { description: Positions } }
+    post:
+      summary: Create position (org.manage or departments.manage)
+      responses: { '201': { description: Created } }
+
+  /teams:
+    get:
+      summary: List teams in organization
+      responses: { '200': { description: Teams } }
+    post:
+      summary: Create team (teams.manage)
+      responses: { '201': { description: Created } }
+
+  # --- Employees & RBAC ---
+  /employees:
+    get:
+      summary: List employees in organization (users.manage)
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+        - name: status
+          in: query
+          schema: { type: string }
+      responses:
+        '200': { description: Employee list }
+    post:
+      summary: Create employee + invited user account (users.manage; public registration disabled)
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '201': { description: Employee created }
+
+  /employees/{id}:
+    get:
+      summary: Get employee record (users.manage or self)
+      parameters:
+        - $ref: '#/components/parameters/ResourceId'
+      responses: { '200': { description: Employee detail } }
+    patch:
+      summary: Update admin-managed employee fields (users.manage)
+      parameters:
+        - $ref: '#/components/parameters/ResourceId'
+      responses: { '200': { description: Updated } }
+
+  /employees/{id}/deactivate:
+    post:
+      summary: Deactivate employee account (soft delete), revoke all sessions/devices (users.suspend + MFA)
+      parameters:
+        - $ref: '#/components/parameters/ResourceId'
+      responses:
+        '200': { description: Employee deactivated and sessions revoked }
+
+  /employees/{id}/suspend:
+    post:
+      deprecated: true
+      summary: Temporarily suspend employee account (reversible; Phase 0 compatibility)
+      parameters:
+        - $ref: '#/components/parameters/ResourceId'
+      responses:
+        '200': { description: Employee suspended }
+
+  /employees/{id}/reactivate:
+    post:
+      summary: Reactivate a suspended/disabled account (users.suspend + MFA)
+      parameters:
+        - $ref: '#/components/parameters/ResourceId'
+      responses:
+        '200': { description: Employee reactivated }
+
+  /roles:
+    get:
+      summary: List roles & attached permissions (roles.manage or users.manage)
+      responses: { '200': { description: Role list } }
+    post:
+      summary: Create custom role (roles.manage + MFA)
+      responses: { '201': { description: Role created } }
+
+  /users/{id}/roles:
+    put:
+      summary: Replace scoped role assignments for a user (roles.manage + MFA)
+      parameters:
+        - $ref: '#/components/parameters/ResourceId'
+      responses: { '200': { description: Roles updated and audited } }
+
+  # --- Audit Logs ---
+  /audit-logs:
+    get:
+      summary: List append-oriented non-plaintext audit logs (audit.read + MFA)
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+        - name: action
+          in: query
+          schema: { type: string }
+      responses:
+        '200': { description: Audit log page }
+
+  /admin/audit-logs:
+    get:
+      deprecated: true
+      summary: Alias of /audit-logs (Phase 0 compatibility)
+      responses:
+        '200': { description: Audit log page }
+
+  # --- Admin Health Snapshot ---
+  /admin/health:
+    get:
+      summary: Detailed health snapshot with component latencies and free disk bytes (health.read)
+      responses:
+        '200':
+          description: Detailed health snapshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadinessResponse'
+        '503':
+          description: One or more dependencies degraded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadinessResponse'
+
+  # --- Encrypted Backups ---
+  /backups:
+    get:
+      summary: List backup job records (backups.manage + MFA)
+      responses:
+        '200': { description: Backup jobs }
+    post:
+      summary: Queue encrypted backup job (backups.manage + MFA)
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [backup_type]
+              properties:
+                backup_type: { type: string, enum: [database, objects, full] }
+      responses:
+        '202': { description: Backup job queued }
+
+  /backups/{id}/status:
+    get:
+      summary: Retrieve verification status and checksum of a backup job (backups.manage + MFA)
+      parameters:
+        - $ref: '#/components/parameters/ResourceId'
+      responses:
+        '200': { description: Backup job status }
+
+  /admin/backups/run:
+    post:
+      deprecated: true
+      summary: Alias of POST /backups (Phase 0 compatibility)
+      responses:
+        '202': { description: Backup job queued }
+
+  # --- Reserved Phase 2–4 Contracts (see Phase 0 baseline; NOT implemented in Phase 1) ---
+  /groups:
+    get:
+      summary: "[Phase 2] List authorized groups/forums (no DMs)"
+      responses: { '501': { description: Not implemented in Phase 1 } }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      schema: { type: string, maxLength: 128 }
+    ResourceId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+  responses:
+    Error:
+      description: Standardized error envelope
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  schemas:
+    ServerInfoResponse:
+      type: object
+      required: [server_id, org_id, org_name, version, ed25519_pubkey_b64, fingerprint_sha256, api_version, signature_b64]
+      properties:
+        server_id: { type: string, format: uuid }
+        org_id: { type: string, format: uuid }
+        org_name: { type: string }
+        version: { type: string }
+        api_version: { type: string, example: v1 }
+        lan_base_url: { type: string, format: uri }
+        remote_base_url: { type: string, format: uri }
+        ed25519_pubkey_b64: { type: string }
+        fingerprint_sha256: { type: string, minLength: 64, maxLength: 64 }
+        signature_b64: { type: string }
+        capabilities:
+          type: array
+          items: { type: string }
+    LivenessResponse:
+      type: object
+      required: [status, version, timestamp]
+      properties:
+        status: { type: string, enum: [ok] }
+        version: { type: string }
+        timestamp: { type: string, format: date-time }
+    ReadinessSummaryResponse:
+      type: object
+      required: [status, timestamp]
+      properties:
+        status: { type: string, enum: [ready, degraded] }
+        timestamp: { type: string, format: date-time }
+    ReadinessResponse:
+      type: object
+      required: [status, checks, timestamp]
+      properties:
+        status: { type: string, enum: [ready, degraded] }
+        checks:
+          type: object
+          additionalProperties:
+            type: object
+            properties:
+              status: { type: string, enum: [ok, fail] }
+              latency_ms: { type: integer }
+        disk_free_bytes: { type: integer }
+        timestamp: { type: string, format: date-time }
+    PairingBundleResponse:
+      type: object
+      required: [pairing_id, expires_at, enrollment_token, qr_payload]
+      properties:
+        pairing_id: { type: string, format: uuid }
+        intended_employee_id: { type: string, format: uuid }
+        token_purpose: { type: string, enum: [initial_enroll, add_device] }
+        expires_at: { type: string, format: date-time }
+        enrollment_token: { type: string }
+        qr_payload: { type: string }
+    AuthResponse:
+      type: object
+      properties:
+        mfa_required: { type: boolean }
+        mfa_enrollment_required: { type: boolean }
+        must_change_password: { type: boolean }
+        mfa_challenge_token: { type: string }
+        access_token: { type: string }
+        refresh_token: { type: string }
+        expires_in_seconds: { type: integer }
+        recovery_codes:
+          type: array
+          items: { type: string }
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, request_id]
+          properties:
+            code: { type: string }
+            message: { type: string }
+            retry_after_seconds: { type: integer }
+            request_id: { type: string }

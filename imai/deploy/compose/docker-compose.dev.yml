@@ -1,0 +1,26 @@
+# Development override ONLY — NEVER use in production!
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
+
+services:
+  caddy:
+    environment:
+      IMAI_CADDYFILE: Caddyfile.lan
+    volumes:
+      - "../caddy/Caddyfile.lan:/etc/caddy/Caddyfile:ro"
+
+  api:
+    environment:
+      IMAI_ENV: development
+      IMAI_LOG_LEVEL: debug
+    ports:
+      - "127.0.0.1:8080:8080"
+
+  # Bound strictly to loopback (127.0.0.1) for local developer tooling only.
+  postgres:
+    ports:
+      - "127.0.0.1:5432:5432"
+
+  redis:
+    ports:
+      - "127.0.0.1:6379:6379"

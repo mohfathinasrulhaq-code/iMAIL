@@ -1,0 +1,39 @@
+[package]
+name = "imai-crypto-core"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "iMAI Phase 0 OpenMLS & streaming AEAD proof-of-concept core (NOT production-ready)"
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = ["memory-poc"]
+memory-poc = []
+# Enable on target host once Android NDK / Xcode SQLCipher cross-compile toolchain is ready:
+# sqlcipher-store = ["dep:rusqlite", "dep:openmls_sqlite_storage"]
+
+[dependencies]
+# OpenMLS RFC 9420 evaluation (verify exact API against docs.rs on cargo update)
+openmls = "0.9"
+openmls_rust_crypto = "0.5"
+openmls_basic_credential = "0.5"
+openmls_traits = "0.5"
+openmls_memory_storage = "0.5"
+tls_codec = "0.4"
+
+# Chunked AEAD streaming for attachments up to 750 MB ceiling (ADR-008)
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
+sha2 = "0.10"
+rand = "0.8"
+zeroize = { version = "1.8", features = ["derive"] }
+thiserror = "2.0"
+
+# Optional persistent encrypted storage (enable with --features sqlcipher-store)
+rusqlite = { version = "0.32", optional = true, features = ["sqlcipher"] }
+openmls_sqlite_storage = { version = "0.3", optional = true }
+
+[dev-dependencies]
+hex = "0.4"

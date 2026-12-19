@@ -1,0 +1,39 @@
+# syntax=docker/dockerfile:1.7
+FROM golang:1.23-alpine AS builder
+
+RUN apk add --no-cache ca-certificates git
+
+WORKDIR /src
+COPY go.mod go.sum* ./
+RUN go mod download
+
+COPY . .
+ARG VERSION=1.0.0-phase1
+RUN CGO_ENABLED=0 GOOS=linux go build \
+    -trimpath \
+    -ldflags="-s -w -X main.version=${VERSION}" \
+    -o /out/imai-api ./cmd/server
+RUN CGO_ENABLED=0 GOOS=linux go build \
+    -trimpath \
+    -ldflags="-s -w" \
+    -o /out/imai-bootstrap ./cmd/bootstrap
+
+FROM alpine:3.20
+RUN apk add --no-cache ca-certificates tzdata postgresql16-client age curl \
+    && addgroup -S -g 10001 imai \
+    && adduser -S -u 10001 -G imai -h /app imai
+
+WORKDIR /app
+COPY --from=builder /out/imai-api /app/imai-api
+COPY --from=builder /out/imai-bootstrap /app/imai-bootstrap
+COPY --from=builder /src/migrations /app/migrations
+
+RUN mkdir -p /var/lib/imai/backups && chown -R imai:imai /app /var/lib/imai
+
+USER 10001:10001
+EXPOSE 8080
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:8080/api/v1/server/health || exit 1
+
+ENTRYPOINT ["/app/imai-api"]

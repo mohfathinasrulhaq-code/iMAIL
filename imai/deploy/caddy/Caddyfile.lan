@@ -1,0 +1,46 @@
+# iMAI — Caddy Reverse Proxy (Home Server LAN / WireGuard Profile — NO Public Domain)
+#
+# Uses Caddy's built-in internal PKI (`tls internal`) to issue valid certificates
+# signed by a local Root CA (`/data/caddy/pki/authorities/local/root.crt`).
+# Distribute ONLY `root.crt` (NOT `root.key`!) to managed mobile devices or MDM.
+# NEVER disable TLS certificate verification on the mobile client.
+
+{
+	local_certs
+}
+
+{$IMAI_DOMAIN:imai.corp.local} {
+	tls internal
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		Permissions-Policy "geolocation=(), camera=(), microphone=()"
+		-Server
+	}
+
+	request_body {
+		max_size 20MB
+	}
+
+	# Never expose internal Prometheus metrics through the reverse proxy (Finding #9)
+	handle /metrics {
+		respond 404
+	}
+	handle /metrics/* {
+		respond 404
+	}
+
+	reverse_proxy api:8080 {
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-Proto https
+	}
+
+	log {
+		output stdout
+		format json
+	}
+}
