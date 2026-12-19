@@ -13,6 +13,7 @@ import (
 
 	"github.com/imai-project/imai/services/api/internal/alerts"
 	"github.com/imai-project/imai/services/api/internal/audit"
+	"github.com/imai-project/imai/services/api/internal/audithttp"
 	"github.com/imai-project/imai/services/api/internal/auth"
 	"github.com/imai-project/imai/services/api/internal/backups"
 	"github.com/imai-project/imai/services/api/internal/cache"
@@ -124,7 +125,7 @@ func main() {
 	orgH := &organization.Handler{DB: db, Audit: auditSvc}
 	empH := &employees.Handler{DB: db, Redis: rdb, Hasher: hasher, Audit: auditSvc}
 	rbacH := &rbac.Handler{DB: db, Redis: rdb, Audit: auditSvc}
-	auditH := &audit.Handler{Service: auditSvc}
+	auditH := &audithttp.Handler{Service: auditSvc}
 	backupH := &backups.Handler{
 		DB: db, Audit: auditSvc, Notifier: notifier,
 		DatabaseURL: cfg.DatabaseURL, BackupDir: cfg.BackupDir,
